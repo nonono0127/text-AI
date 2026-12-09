@@ -334,19 +334,22 @@ def call_sogoteki_from_ocr(client: anthropic.Anthropic, ocr_text: str, grade: st
     return "".join(generated).strip()
 
 
-def _save_scan_excel(results: list[tuple[str, str]]) -> io.BytesIO:
-    """(読み取ったこと, 所見) のリストをExcelに書き出してBytesIOで返す"""
+def _save_scan_excel(results: list[tuple[str, str, str]]) -> io.BytesIO:
+    """(ファイル名, 読み取ったこと, 所見) のリストをExcelに書き出してBytesIOで返す"""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "所見"
-    ws.cell(1, 1, "読み取ったこと")
-    ws.cell(1, 2, "所見")
+    ws.cell(1, 1, "ファイル名")
+    ws.cell(1, 2, "読み取ったこと")
+    ws.cell(1, 3, "所見")
     wrap = Alignment(wrap_text=True)
-    for r, (ocr, shoken) in enumerate(results, 2):
-        ws.cell(r, 1, ocr).alignment = wrap
-        ws.cell(r, 2, shoken).alignment = wrap
-    ws.column_dimensions["A"].width = 60
-    ws.column_dimensions["B"].width = 50
+    for r, (fname, ocr, shoken) in enumerate(results, 2):
+        ws.cell(r, 1, fname)
+        ws.cell(r, 2, ocr).alignment = wrap
+        ws.cell(r, 3, shoken).alignment = wrap
+    ws.column_dimensions["A"].width = 25
+    ws.column_dimensions["B"].width = 55
+    ws.column_dimensions["C"].width = 50
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
@@ -383,7 +386,7 @@ def _tab_sogoteki_scan(client: anthropic.Anthropic):
         status = st.empty()
         log_area = st.empty()
         log_lines: list[str] = []
-        results: list[tuple[str, str]] = []
+        results: list[tuple[str, str, str]] = []
 
         for i, img in enumerate(scan_images):
             ext = os.path.splitext(img.name)[1].lower()
@@ -396,27 +399,27 @@ def _tab_sogoteki_scan(client: anthropic.Anthropic):
 
             if ocr_text == "読み取れませんでした":
                 log_lines[-1] = f"{i + 1}. {img.name}: 読み取れませんでした"
-                results.append((ocr_text, ""))
+                results.append((img.name, ocr_text, ""))
             else:
                 log_lines[-1] = f"{i + 1}. {img.name}: OCR完了、所見生成中..."
                 log_area.text("\n".join(log_lines[-20:]))
                 try:
                     shoken = call_sogoteki_from_ocr(client, ocr_text, scan_grade, scan_length)
                     log_lines[-1] = f"{i + 1}. {img.name}: 完了 ({len(shoken)}字)"
-                    results.append((ocr_text, shoken))
+                    results.append((img.name, ocr_text, shoken))
                 except anthropic.AuthenticationError:
                     st.error("APIキーが無効です。")
                     return
                 except Exception as e:
                     log_lines[-1] = f"{i + 1}. {img.name}: 所見生成エラー - {e}"
-                    results.append((ocr_text, ""))
+                    results.append((img.name, ocr_text, ""))
 
             progress.progress((i + 1) / total)
             log_area.text("\n".join(log_lines[-20:]))
 
         status.empty()
-        ok = sum(1 for _, s in results if s)
-        ng = sum(1 for o, _ in results if o == "読み取れませんでした")
+        ok = sum(1 for _, _, s in results if s)
+        ng = sum(1 for _, o, _ in results if o == "読み取れませんでした")
         st.success(f"完了: {ok}件生成 / {ng}件読み取り不可（Excelで確認・修正できます）")
 
         st.download_button(
@@ -433,8 +436,8 @@ def _tab_sogoteki_scan(client: anthropic.Anthropic):
     # ── ② 修正後のExcelを再アップロードして再生成 ──────────
     st.subheader("② 修正後のExcelを再アップロードして再生成")
     st.caption(
-        "「読み取れませんでした」の**A列**を手入力で修正したExcelをアップロードすると、"
-        "**B列（所見）が空欄の行だけ**再生成します。"
+        "「読み取れませんでした」の**B列（読み取ったこと）**を手入力で修正したExcelをアップロードすると、"
+        "**C列（所見）が空欄の行だけ**再生成します。"
     )
 
     re_excel = st.file_uploader(
@@ -455,13 +458,13 @@ def _tab_sogoteki_scan(client: anthropic.Anthropic):
         ws = wb.active
         to_process = [
             r for r in range(2, ws.max_row + 1)
-            if ws.cell(r, 1).value
-            and str(ws.cell(r, 1).value).strip() not in ("", "読み取れませんでした")
-            and not ws.cell(r, 2).value
+            if ws.cell(r, 2).value
+            and str(ws.cell(r, 2).value).strip() not in ("", "読み取れませんでした")
+            and not ws.cell(r, 3).value
         ]
 
         if not to_process:
-            st.info("再生成が必要な行がありません（B列が空の行がないか、A列がすべて「読み取れませんでした」です）。")
+            st.info("再生成が必要な行がありません（C列が空の行がないか、B列がすべて「読み取れませんでした」です）。")
         else:
             total = len(to_process)
             st.info(f"再生成対象: {total} 行")
@@ -469,11 +472,11 @@ def _tab_sogoteki_scan(client: anthropic.Anthropic):
             status = st.empty()
             ok = err = 0
             for i, r in enumerate(to_process):
-                ocr = str(ws.cell(r, 1).value).strip()
+                ocr = str(ws.cell(r, 2).value).strip()
                 status.text(f"行{r} 処理中... ({i + 1}/{total})")
                 try:
                     shoken = call_sogoteki_from_ocr(client, ocr, re_grade, re_length)
-                    ws.cell(r, 2, shoken).alignment = Alignment(wrap_text=True)
+                    ws.cell(r, 3, shoken).alignment = Alignment(wrap_text=True)
                     ok += 1
                 except anthropic.AuthenticationError:
                     st.error("APIキーが無効です。")
