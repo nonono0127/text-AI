@@ -5,29 +5,48 @@ import os
 
 
 def load_examples_from_column(filepath: str, col_idx: int, max_examples: int = 5) -> list[str]:
-    """任意の列から所見テキストのサンプルを読み込む"""
+    """任意の列から所見テキストのサンプルを読み込む（xls/xlsx両対応）"""
     if not os.path.exists(filepath):
         return []
-    try:
-        import xlrd
-    except ImportError:
-        return []
+    ext = os.path.splitext(filepath)[1].lower()
     examples = []
-    try:
-        wb = xlrd.open_workbook(filepath)
-        for sheet in wb.sheets():
-            for row_idx in range(1, sheet.nrows):
-                if sheet.ncols > col_idx:
-                    text = str(sheet.cell(row_idx, col_idx).value).strip()
-                    text = text.lstrip("　").strip()
-                    if text and text not in ("", "nan", "0.0") and len(text) > 20:
+
+    if ext == ".xlsx":
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(filepath)
+            ws = wb.active
+            for r in range(2, ws.max_row + 1):
+                v = ws.cell(r, col_idx + 1).value  # openpyxlは1始まり
+                if v:
+                    text = str(v).lstrip("　").strip()
+                    if text and len(text) > 20:
                         examples.append(text)
                 if len(examples) >= max_examples:
                     break
-            if len(examples) >= max_examples:
-                break
-    except Exception:
-        pass
+        except Exception:
+            pass
+    else:
+        try:
+            import xlrd
+        except ImportError:
+            return []
+        try:
+            wb = xlrd.open_workbook(filepath)
+            for sheet in wb.sheets():
+                for row_idx in range(1, sheet.nrows):
+                    if sheet.ncols > col_idx:
+                        text = str(sheet.cell(row_idx, col_idx).value).strip()
+                        text = text.lstrip("　").strip()
+                        if text and text not in ("", "nan", "0.0") and len(text) > 20:
+                            examples.append(text)
+                    if len(examples) >= max_examples:
+                        break
+                if len(examples) >= max_examples:
+                    break
+        except Exception:
+            pass
+
     return examples
 
 

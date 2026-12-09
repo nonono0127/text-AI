@@ -14,10 +14,13 @@ from excel_loader import format_examples_for_prompt, load_examples_from_column, 
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 
-# 通知表所見サンプル
-_EXCEL_PATH = os.path.join(_DIR, "コピー5-1所見.xls")
-_shoken_examples = load_shoken_examples(_EXCEL_PATH, max_examples=5)
-_examples_text = format_examples_for_prompt(_shoken_examples)
+# 通知表所見サンプル（複数ファイルから収集して5件選ぶ）
+_shoken_examples: list[str] = []
+_old_excel = os.path.join(_DIR, "コピー5-1所見.xls")
+_shoken_examples.extend(load_shoken_examples(_old_excel, max_examples=3))
+_new_excel = os.path.join(_DIR, "shoken_sample_new.xlsx")
+_shoken_examples.extend(load_examples_from_column(_new_excel, col_idx=0, max_examples=5))
+_examples_text = format_examples_for_prompt(_shoken_examples[:5])
 
 # 総合的な学習サンプル（H列=index7）
 _sogoteki_examples: list[str] = []
