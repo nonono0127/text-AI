@@ -290,29 +290,46 @@ def _run_generation(client, uploaded_file, start_row, overwrite, read_fn, api_fn
 _SCAN_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 
 
+def _api_call_with_retry(fn, max_retries: int = 4):
+    """レート制限(429)時に指数バックオフでリトライする"""
+    for attempt in range(max_retries):
+        try:
+            return fn()
+        except anthropic.RateLimitError:
+            if attempt < max_retries - 1:
+                wait = 2 ** (attempt + 1)  # 2→4→8→16秒
+                time.sleep(wait)
+            else:
+                raise
+
+
 def ocr_image_with_claude(client: anthropic.Anthropic, image_bytes: bytes, media_type: str) -> str:
-    """Claude Vision APIで画像からテキストを読み取る"""
+    """Claude Vision APIで画像からテキストを読み取る（レート制限時リトライ付き）"""
     img_b64 = base64.standard_b64encode(image_bytes).decode()
     try:
-        response = client.messages.create(
-            model="claude-opus-4-6",
-            max_tokens=800,
-            messages=[{"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": img_b64}},
-                {"type": "text", "text": (
-                    "この画像に書かれているテキストをすべて読み取り、そのまま出力してください。"
-                    "読み取れない・不鮮明な場合は「読み取れませんでした」とだけ返してください。"
-                    "余計な説明や前置きは不要です。"
-                )},
-            ]}]
-        )
+        def _call():
+            return client.messages.create(
+                model="claude-opus-4-6",
+                max_tokens=800,
+                messages=[{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": img_b64}},
+                    {"type": "text", "text": (
+                        "この画像に書かれているテキストをすべて読み取り、そのまま出力してください。"
+                        "読み取れない・不鮮明な場合は「読み取れませんでした」とだけ返してください。"
+                        "余計な説明や前置きは不要です。"
+                    )},
+                ]}]
+            )
+        response = _api_call_with_retry(_call)
         return response.content[0].text.strip()
+    except anthropic.RateLimitError:
+        return "APIエラー（レート制限）"
     except Exception:
         return "読み取れませんでした"
 
 
 def call_sogoteki_from_ocr(client: anthropic.Anthropic, ocr_text: str, grade: str, target_length: str) -> str:
-    """OCRテキストから総合的な学習の所見を生成"""
+    """OCRテキストから総合的な学習の所見を生成（レート制限時リトライ付き）"""
     min_len, max_len = calc_length_range(target_length)
     system_prompt = SOGOTEKI["system_prompt"].format(min_length=min_len, max_length=max_len)
     user_prompt = (
@@ -322,16 +339,20 @@ def call_sogoteki_from_ocr(client: anthropic.Anthropic, ocr_text: str, grade: st
         f"文字数は必ず{min_len}〜{max_len}字の範囲に収めてください。\n"
         "所見文のみを出力してください（説明や前置きは不要です）。"
     )
-    generated = []
-    with client.messages.stream(
-        model="claude-opus-4-6",
-        max_tokens=600,
-        system=system_prompt,
-        messages=[{"role": "user", "content": user_prompt}],
-    ) as stream:
-        for text in stream.text_stream:
-            generated.append(text)
-    return "".join(generated).strip()
+
+    def _call():
+        generated = []
+        with client.messages.stream(
+            model="claude-opus-4-6",
+            max_tokens=600,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_prompt}],
+        ) as stream:
+            for text in stream.text_stream:
+                generated.append(text)
+        return "".join(generated).strip()
+
+    return _api_call_with_retry(_call)
 
 
 def _save_scan_excel(results: list[tuple[str, str, str]]) -> io.BytesIO:
@@ -397,8 +418,8 @@ def _tab_sogoteki_scan(client: anthropic.Anthropic):
 
             ocr_text = ocr_image_with_claude(client, img.read(), media_type)
 
-            if ocr_text == "読み取れませんでした":
-                log_lines[-1] = f"{i + 1}. {img.name}: 読み取れませんでした"
+            if ocr_text in ("読み取れませんでした", "APIエラー（レート制限）"):
+                log_lines[-1] = f"{i + 1}. {img.name}: {ocr_text}"
                 results.append((img.name, ocr_text, ""))
             else:
                 log_lines[-1] = f"{i + 1}. {img.name}: OCR完了、所見生成中..."
@@ -410,17 +431,31 @@ def _tab_sogoteki_scan(client: anthropic.Anthropic):
                 except anthropic.AuthenticationError:
                     st.error("APIキーが無効です。")
                     return
+                except anthropic.RateLimitError:
+                    log_lines[-1] = f"{i + 1}. {img.name}: APIエラー（レート制限）"
+                    results.append((img.name, ocr_text, ""))
                 except Exception as e:
                     log_lines[-1] = f"{i + 1}. {img.name}: 所見生成エラー - {e}"
                     results.append((img.name, ocr_text, ""))
 
             progress.progress((i + 1) / total)
             log_area.text("\n".join(log_lines[-20:]))
+            if i < total - 1:
+                time.sleep(1)  # レート制限対策
 
         status.empty()
         ok = sum(1 for _, _, s in results if s)
         ng = sum(1 for _, o, _ in results if o == "読み取れませんでした")
-        st.success(f"完了: {ok}件生成 / {ng}件読み取り不可（Excelで確認・修正できます）")
+        api_err = sum(1 for _, o, _ in results if "APIエラー" in o)
+        msg = f"完了: {ok}件生成 / {ng}件読み取り不可"
+        if api_err:
+            msg += f" / {api_err}件APIエラー（B列を手入力→再アップロードで再生成できます）"
+        else:
+            msg += "（Excelで確認・修正できます）"
+        if api_err:
+            st.warning(msg)
+        else:
+            st.success(msg)
 
         st.download_button(
             "📥 生成済みExcelをダウンロード",
